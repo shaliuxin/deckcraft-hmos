@@ -705,6 +705,32 @@ fn exact(text: &str) -> Option<&'static str> {
         "Down" => "向下",
         "End" => "结束",
         "Delete Text" => "删除文本",
+
+        // --- v0.19.1 新增（图示 Diagram / 装饰性文本 / Nightly / 渐变点 / 导出格式 / 语言名） ---
+        "Diagram Design" => "图示设计",
+        "Diagram Styles" => "图示样式",
+        "Diagram arrow" => "图示箭头",
+        "Diagram connector" => "图示连接线",
+        "Diagram picture" => "图示图片",
+        "Diagram preview" => "图示预览",
+        "Diagram shape" => "图示形状",
+        "Diagram text" => "图示文本",
+        "Adjust Decorative Text" => "调整装饰性文本",
+        "Choose a Diagram Graphic" => "选择图示图形",
+        "Convert to Diagram" => "转换为图示",
+        "Decorative Text" => "装饰性文本",
+        "Decorative Text Styles" => "装饰性文本样式",
+        "Edit Diagram Text" => "编辑图示文本",
+        "Every slide as its own compressed picture" => "每张幻灯片作为独立压缩图片",
+        "Every slide as its own picture" => "每张幻灯片作为独立图片",
+        "Gradient stop 2" => "渐变点 2",
+        "Insert Picture in Diagram" => "在图示中插入图片",
+        "Insert Picture in Diagram…" => "在图示中插入图片…",
+        "DeckCraft Nightly" => return None, // 产品名保持原版（用户铁律）
+        "DeckCraft Nightly is updated by ArtCraft Launcher" => "DeckCraft Nightly 由 ArtCraft 启动器更新",
+        "Select a Diagram graphic to edit its text." => "选择一个图示图形以编辑其文本。",
+        "Srpski (latinica)" => "塞尔维亚语（拉丁字母）",
+        "Stop color" => "色标颜色",
 _ => return None,
     })
 }
