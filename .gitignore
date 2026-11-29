@@ -30,6 +30,10 @@ signing/
 .ohos/
 local.properties
 
+# Git-LFS tracked media (upstream egui fork marks *.png/*.gif for LFS; we don't use LFS)
+third_party/**/*.png
+third_party/**/*.gif
+
 # Local logs / temp / debug scratch
 *.log
 *.b64

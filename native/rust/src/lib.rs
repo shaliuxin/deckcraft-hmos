@@ -588,8 +588,9 @@ fn worker(config: Config, rx: mpsc::Receiver<Message>) {
                             viewport.events.push(egui::ViewportEvent::Close);
                             close = false;
                         }
-                        // 上游桌面宿主顺序：raw_input_hook(ctx, raw) 先于 logic / ui。
+                        // 上游桌面宿主顺序：raw_input_hook(ctx, raw) + before_input(ctx) 先于 logic / ui。
                         app.raw_input_hook(&ctx, &mut raw);
+                        app.before_input(&ctx);
                         let output = editor_frame(&ctx, &mut app, raw);
                         for command in &output.platform_output.commands {
                             if let egui::OutputCommand::OpenUrl(url) = command {
@@ -665,6 +666,9 @@ fn editor_frame(
     ctx.run_ui(raw, |ui| {
         if ui.ctx().current_pass_index() == 0 {
             app.logic(ui.ctx());
+            // v0.20.0+：关闭决策走 craft_ui::shell::embed 框架（桌面宿主 main.rs:52 同款）。
+            // 有脏文档时弹 quit 对话框并发 CancelClose；无脏文档或已确认则放行 Close。
+            app.close_path(ui.ctx());
         }
         app.ui(ui);
     })

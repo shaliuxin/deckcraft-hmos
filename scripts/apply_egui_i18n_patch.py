@@ -31,7 +31,7 @@ import re
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-FORK = ROOT / "third_party" / "egui-6d518fc"
+FORK = ROOT / "third_party" / "egui-b977090"
 EGUI_SRC = FORK / "crates" / "egui" / "src"
 EPAINT_SRC = FORK / "crates" / "epaint" / "src"
 CARGO = ROOT / "native" / "rust" / "Cargo.toml"
@@ -295,7 +295,7 @@ def patch_cargo() -> None:
         if not target.is_dir():
             sys.exit(f"egui fork has no crate {name} ({target})")
         out.append(
-            f'{m.group(1)}{name} = {{ path = "../../third_party/egui-6d518fc/crates/{name}" }}'
+            f'{m.group(1)}{name} = {{ path = "../../third_party/egui-b977090/crates/{name}" }}'
         )
         changed += 1
     CARGO.write_text("\n".join(out) + "\n", encoding="utf-8")

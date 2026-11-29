@@ -1,6 +1,6 @@
 [package]
 name = "deckcraft-hmos"
-version = "0.19.1"
+version = "0.20.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 publish = false
@@ -35,21 +35,21 @@ libc = "0.2"
 # [patch.crates-io] 整段抄过来，再叠加 wgpu-hal 的鸿蒙 GLES 修补（30.0.1）。
 # 上游根 Cargo.toml（commit c4674f24）的 patch 段：krilla + egui 全家桶 + winit。
 [patch.crates-io]
-krilla = { git = "https://github.com/storytold/craft-libs", rev = "c5a1cbfb5f9049f9270955caffb5bee5997aebf7", version = "=0.8.2" }
-ecolor = { path = "../../third_party/egui-6d518fc/crates/ecolor" }
-emath = { path = "../../third_party/egui-6d518fc/crates/emath" }
-epaint = { path = "../../third_party/egui-6d518fc/crates/epaint" }
-epaint_default_fonts = { path = "../../third_party/egui-6d518fc/crates/epaint_default_fonts" }
-egui = { path = "../../third_party/egui-6d518fc/crates/egui" }
-egui-winit = { path = "../../third_party/egui-6d518fc/crates/egui-winit" }
-egui-wgpu = { path = "../../third_party/egui-6d518fc/crates/egui-wgpu" }
-egui_glow = { path = "../../third_party/egui-6d518fc/crates/egui_glow" }
-egui_extras = { path = "../../third_party/egui-6d518fc/crates/egui_extras" }
-egui_kittest = { path = "../../third_party/egui-6d518fc/crates/egui_kittest" }
-egui_system_font_provider = { path = "../../third_party/egui-6d518fc/crates/egui_system_font_provider" }
-eframe = { path = "../../third_party/egui-6d518fc/crates/eframe" }
-egui_demo_lib = { path = "../../third_party/egui-6d518fc/crates/egui_demo_lib" }
-egui_inspection = { path = "../../third_party/egui-6d518fc/crates/egui_inspection" }
+krilla = { git = "https://github.com/storytold/craft-libs", rev = "8fa4db64a9bb943520259ea95331a303ba788f21", version = "=0.8.2" }
+ecolor = { path = "../../third_party/egui-b977090/crates/ecolor" }
+emath = { path = "../../third_party/egui-b977090/crates/emath" }
+epaint = { path = "../../third_party/egui-b977090/crates/epaint" }
+epaint_default_fonts = { path = "../../third_party/egui-b977090/crates/epaint_default_fonts" }
+egui = { path = "../../third_party/egui-b977090/crates/egui" }
+egui-winit = { path = "../../third_party/egui-b977090/crates/egui-winit" }
+egui-wgpu = { path = "../../third_party/egui-b977090/crates/egui-wgpu" }
+egui_glow = { path = "../../third_party/egui-b977090/crates/egui_glow" }
+egui_extras = { path = "../../third_party/egui-b977090/crates/egui_extras" }
+egui_kittest = { path = "../../third_party/egui-b977090/crates/egui_kittest" }
+egui_system_font_provider = { path = "../../third_party/egui-b977090/crates/egui_system_font_provider" }
+eframe = { path = "../../third_party/egui-b977090/crates/eframe" }
+egui_demo_lib = { path = "../../third_party/egui-b977090/crates/egui_demo_lib" }
+egui_inspection = { path = "../../third_party/egui-b977090/crates/egui_inspection" }
 winit = { git = "https://github.com/storytold/winit.git", rev = "a517b3846ee8457d84ee4975110bfda6797c44dc" }
 # wgpu-hal：鸿蒙 GLES 需 uniform-block 修补；目录不存在即报错，不允许悄悄回退旧版。
 wgpu-hal = { path = "../../third_party/wgpu-hal-30.0.1" }
