@@ -1,10 +1,14 @@
 //! 鸿蒙专属 FFI 边界。编辑器与全部演示文稿逻辑保持在安全 Rust 上游。
 //!
-//! 上游 `deckcraft` 0.15.0 的 `SlideApp` 原生暴露宿主缝
-//! `new(Session, Services)` / `logic(ctx)` / `raw_input_hook(ctx, raw)` / `ui(ui)` /
-//! `run(id, params)` / `open_path(path)`，故上游文件零改动。调用序对齐桌面宿主
-//! `apps/deckcraft/src/main.rs`：`install_ime_pass_hooks(ctx)` → `SlideApp::new` →
-//! 每帧 `raw_input_hook` → `logic` → `ui`。纯 egui 渲染，不涉及 3D 视口深度附件。
+//! 上游 `deckcraft` 0.21.0 的宿主缝改为 `SlideApp::new(ctx, Platform) -> Result<Self, AppError>`：
+//! `Platform` 聚合 InstallSpec / Host / settings Location / FileIntake / AudioOut /
+//! ControlChannel / Frame / at_exit；0.20.0 的 `Services` 五函数闭包（pick_open / read /
+//! write / download / host_save）全部迁入 `craft::host::Files` trait，经 `Host::builder().files()`
+//! 注入。适配层用 `OhosFiles` 实现该 trait：pick/save 同步阻塞桥接 ArkTS 系统 picker
+//! （与旧版 file_picker 同一 Waker 模式，bridge::request 本身即阻塞），read/write 走 std::fs；
+//! 保存落点为 picker 授权 URI（沙箱外）时 Rust 写不了，经 'hostwrite' 桥接 ArkTS fileIo 落盘。
+//! 调用序对齐桌面宿主 `apps/deckcraft/src/main.rs`：`SlideApp::new` → 每帧
+//! `raw_input_hook` → `logic`（内含 craft 运行时的关闭决策）→ `ui`。纯 egui 渲染。
 #![allow(clippy::needless_lifetimes)]
 mod appearance;
 mod bridge;
@@ -17,16 +21,19 @@ mod locale;
 mod render;
 
 use serde::Deserialize;
-use deckcraft_ui_egui::{Services, SlideApp};
-use deckcraft_fonts::FontDb;
+use deckcraft_ui_egui::SlideApp;
+#[cfg(target_env = "ohos")]
+use craft::host::{AppInfo, FileError, Host, PickId, PickKind, PickRequest, Picked, WriteIntent};
+#[cfg(target_env = "ohos")]
+use std::collections::HashMap;
+#[cfg(target_env = "ohos")]
+use std::path::{Path, PathBuf};
 use std::{
-    pin::Pin,
     sync::{
         OnceLock,
         mpsc,
         atomic::{AtomicI8, Ordering},
     },
-    task::{Context, Poll, Wake, Waker},
     time::{Duration, Instant},
 };
 use std::sync::Arc;
@@ -358,37 +365,53 @@ unsafe extern "C" {
     fn dc_request_vsync();
 }
 
-/// 把鸿蒙系统 CJK 面注册进上游字体库，并追加到 `SlideApp.ui_fonts.faces`。
-/// 上游 `theme::add_fallback_faces` 会把该面追加到每个字体族链尾，最低优先级兜底。
+/// 把鸿蒙系统 CJK 面注册进 egui 上下文：`ctx.add_font(FontInsert)` 以 `FontPriority::Lowest`
+/// 追加到每个现有字体族链尾——镜像旧 0.20.0 `app.ui_fonts.faces` + 上游
+/// `theme::add_fallback_faces` 的行为（最低优先级兜底，只补前序字体缺的字形）。
+/// v0.21.0 的 `ui_fonts()` 已是 pub(crate)、`SlideApp.ui_fonts` 字段消失，故改走
+/// egui fork 公开的 `Context::add_font`（context.rs）。
 #[cfg(target_env = "ohos")]
-fn install_cjk_face(app: &mut SlideApp, locale: &str, language: &str) {
+fn install_cjk_face(ctx: &egui::Context, locale: &str, language: &str) {
     let Some(bytes) = locale::cjk_font_bytes(locale, language) else {
         bridge::notify(0, "diagnostic", "no system CJK font found", &[]);
         return;
     };
     let expected_len = bytes.len();
-    let db = FontDb::global();
-    let added = db.add_font(bytes);
-    let face = db.fallback_for_filtered('文', u32::MAX, |f: &deckcraft_fonts::FontFace| f.data().len() == expected_len);
-    match face {
-        Some(face) => {
-            app.ui_fonts.faces.push(face);
-            log::info!("[dc] CJK fallback installed (new faces={added}, {expected_len} bytes)");
-            bridge::notify(0, "diagnostic", "CJK font injected into ui_fonts.faces", &[]);
-        }
-        None => {
-            log::warn!("[dc] CJK face loaded ({added} new) but no matching fallback was returned");
-            bridge::notify(0, "diagnostic", "CJK fallback lookup failed", &[]);
-        }
-    }
+    // 幻灯片画布文本走 fontdb 塑形（文档字体面 → fallback_for 兜底，mesh 渲染），
+    // 不注册进全局字体库中文就是方块——与旧 v0.20.0 `FontDb::global().add_font` 同款。
+    let db = deckcraft_fonts::FontDb::global();
+    let added = db.add_font(bytes.clone());
+    log::info!("[dc] CJK face registered into FontDb (new faces={added})");
+    let mut data = egui::FontData::from_owned(bytes);
+    // 鸿蒙系统 CJK 面是单 face 的 .ttf（HarmonyOS_Sans_SC/TC），索引 0。
+    data.index = 0;
+    // 首次 Context::run 之前 ctx.fonts 还是 None（fonts_mut 会 panic），故不能枚举上下文
+    // 字体族；直接列出界面实际用到的族：Proportional/Monospace + 主题与 craft 运行时的
+    // 命名族 bold/semibold/tab-title。egui 在首个 pass 的 update_fonts_mut 里应用
+    // mem.add_fonts：逐族把 CJK 面追加到链尾（Lowest，只补前序字体缺的字形），
+    // 镜像旧 0.20.0 theme::add_fallback_faces 的行为。
+    let insert: Vec<egui::InsertFontFamily> = [
+        egui::FontFamily::Proportional,
+        egui::FontFamily::Monospace,
+        egui::FontFamily::Name("bold".into()),
+        egui::FontFamily::Name("semibold".into()),
+        egui::FontFamily::Name("tab-title".into()),
+    ]
+    .into_iter()
+    .map(|family| egui::InsertFontFamily { family, priority: egui::FontPriority::Lowest })
+    .collect();
+    let family_count = insert.len();
+    ctx.add_font(egui::FontInsert::new("hmos-cjk", data, insert));
+    log::info!("[dc] CJK fallback installed via ctx.add_font ({expected_len} bytes, {family_count} families)");
+    bridge::notify(0, "diagnostic", "CJK font injected via ctx.add_font", &[]);
 }
 
 #[cfg(target_env = "ohos")]
 fn worker(config: Config, rx: mpsc::Receiver<Message>) {
     bridge::notify(0, "stage", "Rust worker entered", &[]);
     let ctx = egui::Context::default();
-    // 与上游桌面宿主一致：在首个 run_ui 之前安装 IME pass hooks。
-    deckcraft_ui_egui::install_ime_pass_hooks(&ctx);
+    // v0.21.0：`install_ime_pass_hooks` 已删除——IME 由 craft 框架内建（embed::install +
+    // 运行时），软键盘显隐仍按 `output.platform_output.ime` 驱动（下方帧循环不变）。
     let form = form_factor::Form::new(&config.device_type, config.width_vp);
     bridge::notify(
         0,
@@ -400,17 +423,45 @@ fn worker(config: Config, rx: mpsc::Receiver<Message>) {
         &[],
     );
 
-    // 上游桌面宿主用 `Session::new()`（空 session + 起始页）。鸿蒙首屏建一份空白演示文稿，
-    // 便于触摸设备立刻进入 ribbon / 画布；失败则保留上游起始页，不阻塞启动。
-    let mut session = deckcraft_engine::Session::new();
-    match session.execute("file.new", &serde_json::Value::Null) {
+    // v0.21.0 宿主缝：Platform 聚合运行时安装规格、Host（文件服务 = OhosFiles 桥接 ArkTS）、
+    // 设置位置（沙箱目录，跨启动持久）、帧策略（Native：XComponent 全屏，无原生标题栏整合）。
+    // 对齐桌面宿主 `desktop_platform()`：Host::builder(AppInfo).files(...).build()。
+    let host = Host::builder(AppInfo {
+        id: "deckcraft",
+        name: "DeckCraft",
+        version: env!("CARGO_PKG_VERSION"),
+    })
+    .files(Arc::new(OhosFiles::default()))
+    .build();
+    let install = craft::ui::runtime::InstallSpec::new(
+        craft::host::target::ShellInfo::default(),
+        Arc::new(craft::window::system::SystemWindows),
+    );
+    let platform = deckcraft_ui_egui::Platform {
+        install,
+        host,
+        settings: craft::settings::Location::Dir(PathBuf::from(&config.files)),
+        intake: None,
+        audio_out: None,
+        control: None,
+        frame: craft::window::policy::Frame::Native,
+        at_exit: None,
+    };
+    let mut app = match SlideApp::new(&ctx, platform) {
+        Ok(app) => app,
+        Err(error) => {
+            bridge::notify(0, "error", &format!("SlideApp::new failed: {error}"), &[]);
+            return;
+        }
+    };
+    // 鸿蒙首屏建一份空白演示文稿（与旧版一致）：便于触摸设备立刻进入 ribbon / 画布；
+    // 失败则保留上游起始页，不阻塞启动。
+    match app.session.execute("file.new", &serde_json::Value::Null) {
         Ok(_) => log::info!("[dc] blank presentation created"),
         Err(error) => log::warn!("[dc] file.new failed, keeping start screen: {error}"),
     }
-    let mut app = SlideApp::new(session, services(&config.files));
-    // 上游 `ui_setup` 用 `install_fonts_with(ctx, &app.ui_fonts.faces)` 安装界面字体；
-    // 把鸿蒙系统 CJK 面追加进去，中文幻灯片文本才不会显示成方块。
-    install_cjk_face(&mut app, &config.system_locale, &config.language);
+    // 把鸿蒙系统 CJK 面追加到每个字体族链尾（最低优先级兜底），中文文本才不会显示成方块。
+    install_cjk_face(&ctx, &config.system_locale, &config.language);
     bridge::notify(0, "stage", "editor ready", &[]);
 
     // 起始逻辑帧（无用户输入）：让 app 在宿主登记后先跑一次 logic。
@@ -588,9 +639,10 @@ fn worker(config: Config, rx: mpsc::Receiver<Message>) {
                             viewport.events.push(egui::ViewportEvent::Close);
                             close = false;
                         }
-                        // 上游桌面宿主顺序：raw_input_hook(ctx, raw) + before_input(ctx) 先于 logic / ui。
+                        // 上游桌面宿主顺序：raw_input_hook(ctx, raw) 先于 logic / ui。
+                        // v0.21.0：`before_input` / `close_path` 已从 SlideApp 移除——关闭决策
+                        // 移入 craft 运行时（`embed::logic`，app.logic 内部驱动），无需宿主再调。
                         app.raw_input_hook(&ctx, &mut raw);
-                        app.before_input(&ctx);
                         let output = editor_frame(&ctx, &mut app, raw);
                         for command in &output.platform_output.commands {
                             if let egui::OutputCommand::OpenUrl(url) = command {
@@ -663,12 +715,12 @@ fn editor_frame(
 ) -> egui::FullOutput {
     // 与上游宿主一致：每个 pass 的首拍都推进一次 `logic`（内含逐帧 tick），随后把 `ui`
     // 画进 CentralPanel。只跑首帧会让界面停摆。
+    // v0.21.0：关闭决策已由 craft 运行时内建（`SlideApp::logic` → `embed::logic`：有脏
+    // 文档时发 CancelClose 并弹 closing 对话框，守卫完成后发 ViewportCommand::Close），
+    // 旧 `app.close_path` 调用移除；下方 close_action 继续观察这两个命令。
     ctx.run_ui(raw, |ui| {
         if ui.ctx().current_pass_index() == 0 {
             app.logic(ui.ctx());
-            // v0.20.0+：关闭决策走 craft_ui::shell::embed 框架（桌面宿主 main.rs:52 同款）。
-            // 有脏文档时弹 quit 对话框并发 CancelClose；无脏文档或已确认则放行 Close。
-            app.close_path(ui.ctx());
         }
         app.ui(ui);
     })
@@ -698,39 +750,156 @@ fn close_action(validating: bool, commands: &[egui::ViewportCommand]) -> CloseAc
     }
 }
 
-/// 文件服务契约（逐字段核对上游 `crates/ui-egui/src/services.rs`）：
-/// - open：ArkTS 把 picker / want 的授权文件复制进沙箱 `.inbox`，回传**真实路径**；
-///   `pick_open` 与 `read` 都按该路径工作，`open_path_in_background` 直接 `std::fs` 读。
-/// - save：`pick_save` 留空（picker 返回 `file://` URI，不能交给 `std::fs` 写）；
-///   `host_save` / `download` 把字节交给 ArkTS，由 `DocumentViewPicker.save` + `fileIo` 落盘。
-/// - clipboard / audio_out / displays / presenter：鸿蒙首版留空，降级项记入移植报告。
+/// 鸿蒙的 `craft::host::Files` 实现（0.20.0 `Services` 五函数闭包的替代者）：
+/// - `pick(Open/OpenMany/Folder)`：桥接 ArkTS `'open'` → DocumentViewPicker.select 把授权
+///   文件复制进沙箱 `.inbox` 并回传**真实路径** → `Picked::Paths`；`read` 按该路径 std::fs 读。
+/// - `pick(Save)`：桥接 ArkTS `'picksave'`（新增分支）→ DocumentViewPicker.save 回传授权
+///   URI → `Picked::Saved`；真正落盘由随后的 `write()` 收该 URI、经 `'hostwrite'`（新增
+///   分支）桥接 ArkTS fileIo 完成——沙箱外位置 Rust std::fs 写不了。
+/// - `save(bytes)`：桥接 `'hostsave'`（ArkTS saveBytes 弹 picker 直接写盘）→ `Picked::Saved`。
+///   上游仅在 `browser_saves()=true` 时调用它（鸿蒙为 false），保留完整实现。
+/// - pick/save 在 worker 线程同步阻塞等 ArkTS 回包（`bridge::request` 内部即 `rx.recv`），
+///   与旧版 file_picker 同一模式；用户取消以 "cancelled" 回包，映射 `Picked::Cancelled`
+///   （正常流程，切勿 notify error，否则 ArkTS 弹「原生运行错误」框）。
+#[derive(Default)]
+struct OhosFiles {
+    next: Mutex<u64>,
+    answers: Mutex<HashMap<u64, Picked>>,
+}
+
 #[cfg(target_env = "ohos")]
-fn services(files: &str) -> Services {
-    let mut s = Services::default();
-    let files = files.to_string();
-    s.pick_open = Some(Box::new({
-        let files = files.clone();
-        move |_purpose: &str| file_picker("open", &files)
-    }));
-    s.read = Some(Box::new(|path: &str| std::fs::read(path).map_err(|e| e.to_string())));
-    s.write = Some(Box::new(|path: &str, bytes: &[u8]| {
-        std::fs::write(path, bytes).map_err(|e| e.to_string())
-    }));
-    // 让上游的 export / save_as_dialog 走 download 分支（pick_save 为 None 时）。
-    s.download = Some(Box::new(|name: &str, bytes: &[u8]| {
-        match bridge::request("download", name, bytes) {
-            Ok(_) => (),
-            Err(error) => log::warn!("[dc] download failed: {error}"),
+impl OhosFiles {
+    fn ticket(&self) -> u64 {
+        let mut next = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        *next += 1;
+        *next
+    }
+
+    fn store(&self, id: u64, picked: Picked) {
+        self.answers.lock().unwrap_or_else(|e| e.into_inner()).insert(id, picked);
+    }
+
+    /// 把 bridge 回包归一成 `Picked`：取消 → Cancelled；错误 → Failed（并记日志）。
+    fn settle(kind: &str, reply: bridge::Reply, ok: fn(String) -> Picked) -> Picked {
+        match reply {
+            Ok((text, _bytes)) if !text.is_empty() => ok(text),
+            Ok((_text, _bytes)) => {
+                log::warn!("[dc] files kind={kind} returned an empty answer");
+                Picked::Cancelled
+            }
+            Err(error) => {
+                let lower = error.to_ascii_lowercase();
+                if lower.contains("cancel") {
+                    log::info!("[dc] files kind={kind} cancelled by user ({error})");
+                    Picked::Cancelled
+                } else {
+                    log::warn!("[dc] files kind={kind} failed: {error}");
+                    Picked::Failed(error)
+                }
+            }
         }
-    }));
-    // 普通 Save / Save As 走 host_save(name, bytes, save_as)；ArkTS 弹 picker 后写盘。
-    s.host_save = Some(Box::new(|name: &str, bytes: &[u8], _save_as: bool| {
-        bridge::request("hostsave", name, bytes).map(|_| ()).map_err(|error| {
-            log::warn!("[dc] host_save failed: {error}");
-            error
-        })
-    }));
-    s
+    }
+}
+
+#[cfg(target_env = "ohos")]
+impl craft::host::Files for OhosFiles {
+    fn pick(&self, request: PickRequest) -> PickId {
+        let id = self.ticket();
+        let picked = match request.kind {
+            PickKind::Save => {
+                let suggested = request.file_name.clone().unwrap_or_else(|| "Presentation.pptx".to_string());
+                log::info!("[dc] files pick(Save) suggested={suggested:?}");
+                Self::settle("picksave", bridge::request("picksave", &suggested, &[]), |uri| {
+                    Picked::Saved { path: uri.into(), file_type: None }
+                })
+            }
+            // Folder 在鸿蒙没有原生目录选择器，按 Open 处理（尽力而为）。
+            PickKind::Open | PickKind::OpenMany | PickKind::Folder => {
+                log::info!("[dc] files pick({:?}) purpose={:?}", request.kind, request.purpose);
+                Self::settle("open", bridge::request("open", "", &[]), |path| Picked::Paths(vec![path.into()]))
+            }
+        };
+        self.store(id, picked);
+        PickId(id)
+    }
+
+    fn take_answer(&self, id: PickId) -> Option<Picked> {
+        self.answers.lock().unwrap_or_else(|e| e.into_inner()).remove(&id.0)
+    }
+
+    fn forget(&self, id: PickId) {
+        self.answers.lock().unwrap_or_else(|e| e.into_inner()).remove(&id.0);
+    }
+
+    fn pending_pick(&self) -> Option<craft::host::PendingPick> {
+        // pick 同步阻塞到 ArkTS 回包为止，不存在「在屏等待」状态。
+        None
+    }
+
+    fn read(&self, path: &Path) -> Result<Vec<u8>, FileError> {
+        std::fs::read(path).map_err(|e| file_error(e, path))
+    }
+
+    fn write(&self, path: &Path, bytes: &[u8], _intent: WriteIntent) -> Result<bool, FileError> {
+        let text = path.to_string_lossy().into_owned();
+        if is_picker_uri(&text) {
+            // picker 授权 URI（沙箱外）：Rust std::fs 写不了，桥接 ArkTS fileIo 落盘。
+            log::info!("[dc] files write -> hostwrite {text}");
+            return match bridge::request("hostwrite", &text, bytes) {
+                Ok(_) => Ok(false),
+                Err(error) => Err(FileError::Other(error)),
+            };
+        }
+        // 沙箱路径：原子写（temp + rename），与 craft `NoPickFiles` 同款。
+        let tmp =
+            path.with_extension(format!("{}.tmp", path.extension().and_then(|e| e.to_str()).unwrap_or("")));
+        std::fs::write(&tmp, bytes).map_err(|e| file_error(e, path))?;
+        std::fs::rename(&tmp, path).map_err(|e| file_error(e, path))?;
+        Ok(false)
+    }
+
+    fn exists(&self, path: &Path) -> bool {
+        path.exists()
+    }
+
+    fn last_folder(&self, _purpose: &str) -> Option<PathBuf> {
+        None
+    }
+
+    fn save(&self, request: PickRequest, bytes: Vec<u8>) -> PickId {
+        let id = self.ticket();
+        let suggested = request.file_name.clone().unwrap_or_else(|| "Presentation.pptx".to_string());
+        log::info!("[dc] files save({}) suggested={suggested:?} bytes={}", request.purpose, bytes.len());
+        let picked = Self::settle("hostsave", bridge::request("hostsave", &suggested, &bytes), |uri| {
+            Picked::Saved { path: uri.into(), file_type: None }
+        });
+        self.store(id, picked);
+        PickId(id)
+    }
+
+    fn can_pick(&self) -> bool {
+        true
+    }
+
+    fn browser_saves(&self) -> bool {
+        false
+    }
+}
+
+/// picker 回传的授权 URI（`file://docs/...`、`media://...`）：std::fs 不认，须桥接 ArkTS。
+#[cfg(target_env = "ohos")]
+fn is_picker_uri(text: &str) -> bool {
+    text.contains("://")
+}
+
+/// `std::io::Error` → `craft::host::FileError`，保留路径信息（默认 From 实现会丢成空 PathBuf）。
+#[cfg(target_env = "ohos")]
+fn file_error(error: std::io::Error, path: &Path) -> FileError {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => FileError::NotFound(path.to_path_buf()),
+        std::io::ErrorKind::PermissionDenied => FileError::PermissionDenied(path.to_path_buf()),
+        _ => FileError::Other(error.to_string()),
+    }
 }
 
 /// 把落沙箱的文件路径交给上游 `SlideApp::open_path`（同步读；大文件后台路径由
@@ -741,74 +910,6 @@ fn open_into_app(app: &mut SlideApp, path: &str) {
         Ok(_) => log::info!("[dc] open_path ok: {path}"),
         Err(e) => log::warn!("[dc] open_path failed for {path}: {e}"),
     }
-}
-
-/// 文件选择器：在独立线程里同步向 ArkTS 请求文件，拿到沙箱路径后交给上游 open/save 逻辑。
-#[cfg(target_env = "ohos")]
-fn file_picker(kind: &str, text: &str) -> Option<String> {
-    struct Inner {
-        value: Mutex<Option<Option<String>>>,
-        waker: Mutex<Option<Waker>>,
-    }
-    impl Wake for Inner {
-        fn wake(self: Arc<Self>) {
-            if let Some(w) = self.waker.lock().unwrap().take() {
-                w.wake();
-            }
-        }
-    }
-    struct Answer {
-        inner: Arc<Inner>,
-    }
-    impl std::future::Future for Answer {
-        type Output = Option<String>;
-        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-            if let Some(v) = self.inner.value.lock().unwrap().take() {
-                return Poll::Ready(v);
-            }
-            *self.inner.waker.lock().unwrap() = Some(cx.waker().clone());
-            Poll::Pending
-        }
-    }
-    let inner = Arc::new(Inner {
-        value: Mutex::new(None),
-        waker: Mutex::new(None),
-    });
-    let answer = Answer { inner: inner.clone() };
-    let kind = kind.to_string();
-    let text = text.to_string();
-    let join = std::thread::spawn(move || {
-        log::info!("[dc] file_picker request kind={kind} text={text:?}");
-        let path = match bridge::request(&kind, &text, &[]) {
-            // ArkTS 已在沙箱准备好文件；直接把回传路径交给上游 open/save 逻辑。
-            Ok((name, _bytes)) if !name.is_empty() => Some(name),
-            Ok((name, _bytes)) => {
-                log::warn!("[dc] file_picker kind={kind} returned an empty name (len={})", name.len());
-                None
-            }
-            Err(e) => {
-                // 用户在系统选择器点「取消」时，ArkTS 以 "cancelled" 回传（个别设备/版本可能是
-                // "The user canceled" 之类带 cancel 字样）——这是正常流程，不是错误：只返回 None
-                // （deckcraft 视为取消），切勿 notify error，否则 ArkTS 会弹「原生运行错误」框。
-                let lower = e.to_ascii_lowercase();
-                if lower == "cancelled" || lower.contains("cancel") {
-                    log::info!("[dc] file_picker kind={kind} cancelled by user ({e})");
-                } else {
-                    log::warn!("[dc] file_picker kind={kind} failed: {e}");
-                    bridge::notify(0, "error", &e, &[]);
-                }
-                None
-            }
-        };
-        log::info!("[dc] file_picker kind={kind} resolved path={path:?}");
-        *inner.value.lock().unwrap() = Some(path);
-        Arc::clone(&inner).wake();
-    });
-    // Answer 在 worker 写入 inner.value 时即就绪，其 Output 已是 Option<String>，
-    // 直接阻塞取回路径；再 join worker 线程确保其退出（清理）。
-    let path = pollster::block_on(answer);
-    let _ = join.join();
-    path
 }
 
 #[cfg(not(target_env = "ohos"))]

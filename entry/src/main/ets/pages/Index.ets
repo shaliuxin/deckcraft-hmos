@@ -239,6 +239,14 @@ struct Index {
       // 上游 host_save / download 传的是「建议文件名 + 字节」，不是可写 URI：
       // 鸿蒙必须自己弹 DocumentViewPicker.save 取得授权 URI 再写盘。
       this.saveBytes(id, request.text, data);
+    } else if (request.kind === 'picksave') {
+      // v0.21.0 craft::host::Files::pick(Save)：只弹系统保存位置选择器、把原始授权 URI
+      // 回传 Rust（Picked::Saved 的 path）；真正写字节由 Rust 随后调 'hostwrite' 完成。
+      this.pickSaveUri(id, request.text);
+    } else if (request.kind === 'hostwrite') {
+      // v0.21.0 craft::host::Files::write(picker URI)：Rust 把保存字节交回，按
+      // pickSaveUri 回传的授权 URI 落盘（writeSave 兼容解码/编码两种形式）。
+      this.writeSave(id, request.text, data);
     } else if (request.kind === 'ime') {
       // Rust 通知：egui 文本字段获得/失去焦点 → 弹起/收起软键盘。
       this.setImeKeyboard(request.text === 'show');
@@ -466,6 +474,35 @@ struct Index {
     } catch (error) {
       const err = error as Error;
       console.error(`DeckCraft save picker FAILED: ${err.message}`);
+      native.reply(id, false, String(err.message ?? error), new ArrayBuffer(0));
+    }
+  }
+
+  // v0.21.0 Files::pick(Save)：只向系统要保存位置，把原始授权 URI 回传 Rust，不写字节。
+  // 与 pickSave（'save' 分支，回传「解码后的名」）不同：writeSave 写盘要用原始 URI 形式。
+  // Rust worker 阻塞等 native.reply，故成功、取消、异常三条路径都必须回包。
+  private async pickSaveUri(id: number, suggested: string): Promise<void> {
+    const generation = this.generation;
+    try {
+      if (!this.alive || generation !== this.generation) {
+        native.reply(id, false, 'cancelled', new ArrayBuffer(0));
+        return;
+      }
+      const suggestedName = suggested.length > 0 ? suggested : 'Presentation.pptx';
+      const options = new picker.DocumentSaveOptions();
+      options.newFileNames = [suggestedName];
+      const uris = await new picker.DocumentViewPicker(this.context).save(options);
+      if (!this.alive || generation !== this.generation || !uris || uris.length === 0) {
+        console.info(`DeckCraft pickSaveUri: picker cancelled (alive=${this.alive} n=${uris ? uris.length : 0})`);
+        native.reply(id, false, 'cancelled', new ArrayBuffer(0));
+        return;
+      }
+      // 回传原始 URI（百分号编码形式）：writeSave / fileIo.openSync 按此形式写盘。
+      console.info(`DeckCraft pickSaveUri: picker -> ${uris[0]}`);
+      native.reply(id, true, uris[0], new ArrayBuffer(0));
+    } catch (error) {
+      const err = error as Error;
+      console.error(`DeckCraft pickSaveUri FAILED: ${err.message}`);
       native.reply(id, false, String(err.message ?? error), new ArrayBuffer(0));
     }
   }
